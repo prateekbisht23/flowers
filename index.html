@@ -15,12 +15,15 @@
 <body>
 <canvas id="c"></canvas>
 <div id="hint">arranging your bouquet… · drag to turn · scroll to zoom</div>
+<script src="fallback.js"></script>
 <script>
 const hint = document.getElementById('hint');
 const fail = msg => { hint.style.opacity = 1; hint.style.color = '#e88'; hint.textContent = msg; };
 addEventListener('error', e => fail('Something went wrong: ' + e.message));
 // fewer points on phones / small screens, drawn a bit bigger to stay solid
-const DENSITY = (matchMedia('(pointer: coarse)').matches || innerWidth * innerHeight < 900000) ? 0.45 : 0.8;
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl', { antialias: true }) || canvas.getContext('experimental-webgl');
+const DENSITY = !gl ? 0.25 : (matchMedia('(pointer: coarse)').matches || innerWidth * innerHeight < 900000) ? 0.45 : 0.8;
 const SIZE_K = 1 / Math.sqrt(DENSITY);
 // ---------------------------------------------------------------------------
 // A wrapped bouquet of blush lilies, built entirely from coloured 3D points
@@ -347,11 +350,7 @@ function buildScene() {
   ribbon();
 }
 
-// ------------------------------------------------------------------ WebGL
-const canvas = document.getElementById('c');
-const gl = canvas.getContext('webgl', { antialias: true }) || canvas.getContext('experimental-webgl');
-if (!gl) fail('WebGL is turned off in this browser. Enable hardware acceleration (chrome://settings/system) and reload.');
-canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); fail('The graphics card dropped the scene. Reload the page.'); });
+// ------------------------------------------------------------------ rendering
 const VS = `
 attribute vec3 aPos; attribute vec4 aCol; attribute vec4 aFlex; attribute float aSize;
 uniform mat4 uMVP; uniform float uT, uScale, uGrow;
@@ -380,38 +379,69 @@ void main(){
   if (uMode == 0) { if (vCol.a < 0.5) discard; gl_FragColor = vec4(vCol.rgb, 1.); }
   else gl_FragColor = vec4(vCol.rgb, vCol.a*smoothstep(0.25, 0.05, r));
 }`;
-function sh(type, src) {
-  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
-  return s;
+const FOV = 0.7;
+let R;
+if (gl) {
+  canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); fail('The graphics card dropped the scene. Reload the page.'); });
+  const sh = (type, src) => {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+  const uni = n => gl.getUniformLocation(prog, n);
+  const ATTR = [['aPos', 'pos', 3], ['aCol', 'col', 4], ['aFlex', 'flex', 4], ['aSize', 'size', 1]]
+    .map(([n, k, s]) => [gl.getAttribLocation(prog, n), k, s]);
+  const upload = buf => {
+    const m = { n: buf.n, vbo: {} };
+    for (const [, k] of ATTR) {
+      m.vbo[k] = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, m.vbo[k]);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(buf[k]), gl.STATIC_DRAW);
+      buf[k] = null;
+    }
+    return m;
+  };
+  const draw = (m, mode) => {
+    for (const [l, k, s] of ATTR) {
+      if (l < 0) continue;
+      gl.bindBuffer(gl.ARRAY_BUFFER, m.vbo[k]);
+      gl.enableVertexAttribArray(l);
+      gl.vertexAttribPointer(l, s, gl.FLOAT, false, 0, 0);
+    }
+    gl.drawArrays(mode, 0, m.n);
+  };
+  const meshes = {};
+  R = {
+    resize(w, h) { canvas.width = w; canvas.height = h; gl.viewport(0, 0, w, h); },
+    add(buf, kind) { meshes[kind] = upload(buf); },
+    draw(mvp, t, grow) {
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.uniformMatrix4fv(uni('uMVP'), false, new Float32Array(mvp));
+      gl.uniform1f(uni('uT'), t);
+      gl.uniform1f(uni('uScale'), canvas.height / (2 * Math.tan(FOV / 2)));
+      gl.uniform1f(uni('uGrow'), grow);
+      gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.disable(gl.BLEND);
+      gl.uniform1i(uni('uMode'), 0); draw(meshes.solid, gl.POINTS);
+      gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+      gl.uniform1i(uni('uMode'), 1); draw(meshes.soft, gl.POINTS);
+    },
+  };
+} else {
+  // no WebGL in this browser: draw the same points on the CPU instead
+  const cpu = makeCpuRenderer(canvas, { gx: 0.035, gz: 0.02, wx: 0.016, wx2: 0.006, wy: 0.008, wz: 0.014 });
+  R = {
+    resize: cpu.resize,
+    add(buf, kind) { if (kind === 'solid') cpu.add(buf); },
+    draw(mvp, t, grow) { cpu.draw(mvp, t, grow, FOV); },
+  };
 }
-const prog = gl.createProgram();
-gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
-gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
-gl.linkProgram(prog);
-gl.useProgram(prog);
-const uni = n => gl.getUniformLocation(prog, n);
-const ATTR = [['aPos', 'pos', 3], ['aCol', 'col', 4], ['aFlex', 'flex', 4], ['aSize', 'size', 1]]
-  .map(([n, k, s]) => [gl.getAttribLocation(prog, n), k, s]);
-function upload(buf) {
-  const m = { n: buf.n, vbo: {} };
-  for (const [, k] of ATTR) {
-    m.vbo[k] = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, m.vbo[k]);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(buf[k]), gl.STATIC_DRAW);
-    buf[k] = null;
-  }
-  return m;
-}
-function draw(m, mode) {
-  for (const [l, k, s] of ATTR) {
-    if (l < 0) continue;
-    gl.bindBuffer(gl.ARRAY_BUFFER, m.vbo[k]);
-    gl.enableVertexAttribArray(l);
-    gl.vertexAttribPointer(l, s, gl.FLOAT, false, 0, 0);
-  }
-  gl.drawArrays(mode, 0, m.n);
-}
+
 function persp(f, asp, n, fa) {
   const t = 1 / Math.tan(f / 2);
   return [t / asp, 0, 0, 0, 0, t, 0, 0, 0, 0, (fa + n) / (n - fa), -1, 0, 0, 2 * fa * n / (n - fa), 0];
@@ -439,26 +469,24 @@ canvas.addEventListener('pointermove', e => {
 canvas.addEventListener('pointerup', () => drag = null);
 canvas.addEventListener('wheel', e => { e.preventDefault(); zoom = clamp(zoom * Math.exp(e.deltaY * 0.001), 0.4, 2.2); }, { passive: false });
 function resize() {
-  const dpr = Math.min(2, devicePixelRatio || 1);
-  canvas.width = innerWidth * dpr; canvas.height = innerHeight * dpr;
-  gl.viewport(0, 0, canvas.width, canvas.height);
+  const dpr = gl ? Math.min(2, devicePixelRatio || 1) : 1;
+  R.resize(Math.round(innerWidth * dpr), Math.round(innerHeight * dpr));
 }
 addEventListener('resize', resize);
 resize();
 
-let solid, soft, t0;
+let t0;
 hint.textContent = 'arranging your bouquet…';
 // let the loading text paint before the heavy build
 setTimeout(() => {
   buildScene();
-  console.log(`points: ${SOLID.n + SOFT.n}`);
-  solid = upload(SOLID); soft = upload(SOFT);
+  console.log(`points: ${SOLID.n + SOFT.n}, renderer: ${gl ? 'webgl' : 'cpu'}`);
+  R.add(SOLID, 'solid'); R.add(SOFT, 'soft');
   hint.textContent = 'drag to turn · scroll to zoom';
   t0 = performance.now();
   requestAnimationFrame(frame);
 }, 30);
 
-const FOV = 0.7;
 function frame(now) {
   const t = (now - t0) / 1000;
   if (!drag) { vy *= 0.94; yawU += vy; }
@@ -467,21 +495,8 @@ function frame(now) {
   const yaw = yawU + 0.22 * Math.sin(t * 0.12), pitch = pitchU + 0.12 + 0.05 * Math.sin(t * 0.09);
   const tgt = [0, 0.12, 0.05];
   const eye = add(tgt, [dist * Math.sin(yaw) * Math.cos(pitch), dist * Math.sin(pitch), dist * Math.cos(yaw) * Math.cos(pitch)]);
-  const mvp = mul4(persp(FOV, asp, 0.1, 50), lookAt(eye, tgt, [0, 1, 0]));
-
-  gl.clearColor(0, 0, 0, 1);
-  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-  gl.uniformMatrix4fv(uni('uMVP'), false, new Float32Array(mvp));
-  gl.uniform1f(uni('uT'), t);
-  gl.uniform1f(uni('uScale'), canvas.height / (2 * Math.tan(FOV / 2)));
-  gl.uniform1f(uni('uGrow'), ROOT_Y + t * 1.4);
-
-  gl.enable(gl.DEPTH_TEST); gl.depthMask(true); gl.disable(gl.BLEND);
-  gl.uniform1i(uni('uMode'), 0); draw(solid, gl.POINTS);
-  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
-  gl.uniform1i(uni('uMode'), 1); draw(soft, gl.POINTS);
-
-  if (t > 6) document.getElementById('hint').style.opacity = 0;
+  R.draw(mul4(persp(FOV, asp, 0.1, 50), lookAt(eye, tgt, [0, 1, 0])), t, ROOT_Y + t * 1.4);
+  if (t > 6) hint.style.opacity = 0;
   requestAnimationFrame(frame);
 }
 </script>

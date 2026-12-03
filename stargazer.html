@@ -15,6 +15,7 @@
 <body>
 <canvas id="c"></canvas>
 <div id="hint">growing lilies… · drag to turn · scroll to zoom</div>
+<script src="fallback.js"></script>
 <script>
 // ---------------------------------------------------------------------------
 // Point-cloud lilies: every petal, stamen, stem and leaf is sampled as tens of
@@ -285,7 +286,9 @@ function buildScene() {
 
 // ------------------------------------------------------------------ WebGL
 const canvas = document.getElementById('c');
-const gl = canvas.getContext('webgl', { antialias: true });
+const gl = canvas.getContext('webgl', { antialias: true }) || canvas.getContext('experimental-webgl');
+// no WebGL in this browser: draw the same points on the CPU instead
+const cpu = gl ? null : makeCpuRenderer(canvas, { gx: 0.07, gz: 0.035, wx: 0.022, wx2: 0.008, wy: 0.01, wz: 0.018 });
 const VS = `
 attribute vec3 aPos; attribute vec4 aCol; attribute vec4 aFlex; attribute float aSize;
 uniform mat4 uMVP; uniform float uT, uScale, uGrow;
@@ -321,13 +324,17 @@ function sh(type, src) {
   if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
   return s;
 }
-const prog = gl.createProgram();
-gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
-gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
-gl.linkProgram(prog);
-gl.useProgram(prog);
-const loc = n => gl.getAttribLocation(prog, n), uni = n => gl.getUniformLocation(prog, n);
-const ATTR = [['aPos', 'pos', 3], ['aCol', 'col', 4], ['aFlex', 'flex', 4], ['aSize', 'size', 1]].map(([n, k, s]) => [loc(n), k, s]);
+let uni = () => null, ATTR = [];
+if (gl) {
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+  const loc = n => gl.getAttribLocation(prog, n);
+  uni = n => gl.getUniformLocation(prog, n);
+  ATTR = [['aPos', 'pos', 3], ['aCol', 'col', 4], ['aFlex', 'flex', 4], ['aSize', 'size', 1]].map(([n, k, s]) => [loc(n), k, s]);
+}
 function upload(buf) {
   const m = { n: buf.n, vbo: {} };
   for (const [, k] of ATTR) {
@@ -377,6 +384,7 @@ canvas.addEventListener('pointerup', () => drag = null);
 canvas.addEventListener('wheel', e => { e.preventDefault(); zoom = clamp(zoom * Math.exp(e.deltaY * 0.001), 0.4, 2.2); }, { passive: false });
 
 function resize() {
+  if (cpu) return cpu.resize(innerWidth, innerHeight);
   const dpr = Math.min(2, devicePixelRatio || 1);
   canvas.width = innerWidth * dpr; canvas.height = innerHeight * dpr;
   gl.viewport(0, 0, canvas.width, canvas.height);
@@ -385,7 +393,8 @@ addEventListener('resize', resize);
 resize();
 
 buildScene();
-const solid = upload(SOLID), soft = upload(SOFT), lines = upload(LINES);
+let solid, soft, lines;
+if (cpu) cpu.add(SOLID); else { solid = upload(SOLID); soft = upload(SOFT); lines = upload(LINES); }
 console.log(`points: ${SOLID.n + SOFT.n}, threads: ${LINES.n / 2}`);
 
 const FOV = 0.7;
@@ -399,6 +408,11 @@ function frame(now) {
   const tgt = [0.02, 0.02, 0.05];
   const eye = add(tgt, [dist * Math.sin(yaw) * Math.cos(pitch), dist * Math.sin(pitch), dist * Math.cos(yaw) * Math.cos(pitch)]);
   const mvp = mul4(persp(FOV, asp, 0.1, 50), lookAt(eye, tgt, [0, 1, 0]));
+  if (cpu) {
+    cpu.draw(mvp, t, ROOT_Y - 0.4 + t * 0.9, FOV);
+    if (t > 6) document.getElementById('hint').style.opacity = 0;
+    return requestAnimationFrame(frame);
+  }
 
   gl.clearColor(0, 0, 0, 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
