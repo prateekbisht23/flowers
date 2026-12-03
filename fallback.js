@@ -25,7 +25,7 @@ function makeCpuRenderer(canvas, amp) {
       meshes.push({ n, col, pos: Float32Array.from(buf.pos), flex: Float32Array.from(buf.flex), size: Float32Array.from(buf.size) });
     },
     draw(m, t, grow, fov) {
-      px.fill(0xFF000000);
+      px.fill(0);
       depth.fill(Infinity);
       const sc = H / (2 * Math.tan(fov / 2));
       const wind = Math.sin(t * 0.47) * 0.6 + Math.sin(t * 1.13 + 1.7) * 0.25 + Math.sin(t * 2.3) * 0.08;
